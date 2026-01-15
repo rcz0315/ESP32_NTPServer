@@ -2,16 +2,15 @@
 #include <HardwareSerial.h>
 #include <TimeLib.h>
 #include <TinyGPSPlus.h>
-#include <SPIFFS.h>
 #include <ESPping.h>
 
-#include <ArduinoOTA.h>
+#include <Update.h>
 #include <ArduinoJson.h>
 #include <AsyncTCP.h>           //by ESP32Async
 #include <ESPAsyncWebServer.h>  //by ESP32Async
 
 #include "WiFiNTPServer.h"  // Introduce NTPServer library
-#include "html_mini.h"           // Include the HTML header
+#include "html.h"           // Include the HTML header (html_mini.h)
 
 // Current version
 String versionString = "********";
@@ -50,9 +49,6 @@ int64_t lastPPSTime = 0;
 String nmeaSentences[25];
 int nmeaIndex = 0;
 
-// OTA status information
-String deviceStatus = "Initializing";
-
 void IRAM_ATTR ppsInterrupt() {
   // PPS signal detection, set PPS signal flag
   lastPPSTime = esp_timer_get_time();  // Set lastPPSTime to the current time during initialization
@@ -60,6 +56,21 @@ void IRAM_ATTR ppsInterrupt() {
 }
 
 void gpsTask(void *parameter) {
+  // ---initialization---//
+  vTaskDelay(pdMS_TO_TICKS(2000));  // Delay for 2 seconds to allow the GPS to stabilize
+  // Clear any remaining data in the UART buffer
+  while (ss.available()) {
+    ss.read();
+  }
+  // Wait for the first '$' to appear, ensuring a complete sentence
+  while (true) {
+    if (ss.read() == '$') {
+      gps.encode('$');
+      break;
+    }
+  }
+  // ---Initialization complete---//
+  
   for (;;) {
     // Read GPS NMEA data and pass it to TinyGPSPlus library for decoding
     while (ss.available()) {
@@ -86,15 +97,19 @@ void gpsTask(void *parameter) {
         newTime.tm_hour = gps.time.hour();
         newTime.tm_min = gps.time.minute();
         newTime.tm_sec = gps.time.second();
-        ntpServer.setReferenceTime(newTime, esp_timer_get_time());
+
+        // Use `lastPPSTime`, the microsecond time captured during the interrupt, 
+        // as the base for setting the microsecond portion of the reference time
+        ntpServer.setReferenceTime(newTime, lastPPSTime);
 
         // Update internal RTC time, which will be lost if power is off
         tv.tv_sec = mktime(&newTime);
-        tv.tv_usec = esp_timer_get_time() - lastPPSTime;
+        
+        // The microsecond setting of `settimeofday` is set to 0 when the PPS pulse occurs
+        tv.tv_usec = 0;
         settimeofday(&tv, NULL);
 
         ppsFlag = false;                     // Reset PPS signal flag
-        lastPPSTime = esp_timer_get_time();  // Update timestamp
       }
     }
 
@@ -137,12 +152,7 @@ void setup() {
   );
 
   ntpServer.begin();  // Initialize NTPServer
-
-  // Initialize SPIFFS
-  if (!SPIFFS.begin(true)) {
-    Serial.println("An Error has occurred while mounting SPIFFS");
-    return;
-  }
+  ntpServer.setServerPrecision(0.000001);  // Set server precision to 1 microsecond
 
   // OTA Setup
   ArduinoOTA.onStart([]() {
@@ -177,7 +187,7 @@ void setup() {
   ArduinoOTA.setMdnsEnabled(false);
   ArduinoOTA.begin();
 
-  // Serve the index.html
+  // Define HTTP server
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/html", index_html);
   });
@@ -186,7 +196,6 @@ void setup() {
   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest *request) {
     char timeBuf[20];
     snprintf(timeBuf, sizeof(timeBuf), "%04d/%02d/%02d %02d:%02d:%02d", gps.date.year(), gps.date.month(), gps.date.day(), gps.time.hour(), gps.time.minute(), gps.time.second());
-
     String nmeaData = "";
     for (int i = 0; i < 25; i++) {
       nmeaData += nmeaSentences[i] + "\n";
@@ -212,12 +221,6 @@ void setup() {
     request->send(response);
     restartRequested = true;
     restartTime = millis() + 1000;
-  });
-
-  server.on("/api/restart", HTTP_OPTIONS, [](AsyncWebServerRequest *request) {
-    AsyncWebServerResponse *response = request->beginResponse(204);
-    addCORS(response);
-    request->send(response);
   });
 
   // Handle /api/update endpoint
@@ -287,5 +290,4 @@ void loop() {
   }
   
   ntpServer.update();  // Respond to NTP access
-  ArduinoOTA.handle();
 }
