@@ -5,6 +5,8 @@ Please note that the hardware used in this document is: `NodeMCU-32S`, `ATGM336H
 
 Although `ATGM336H-5N` can be powered by 5V, it is found that the GPS clock is about 6s slower than time.gov when using 5V, and it is reduced to less than 1s when using `3.3V` power supply.
 
+Because the ATGM336H-5N does not provide "leap second announcement information," the related functionality for "leap second announcements" has been omitted from the code.
+
 Compatible with Arduino ESP32 version `3.x`
 
 ## Quick Start
