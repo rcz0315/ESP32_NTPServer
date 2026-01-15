@@ -65,6 +65,10 @@ const char* index_html = R"rawliteral(
       <strong>Firmware Version:</strong>
       <span id="versionString">Loading...</span>
     </p>
+    <p>
+      <strong>Commands: </strong>
+      <span>w32tm /stripchart /computer:[ESP32 IP]</span>
+    </p>  
     <form id="uploadForm">
       <input type="file" id="fileInput" name="update" accept=".bin" />
       <button type="button" class="button" onclick="uploadFile()">Upload Firmware</button></form>
