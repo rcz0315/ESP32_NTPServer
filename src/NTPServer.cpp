@@ -1,10 +1,11 @@
 #include <Arduino.h>
 #include <WiFiUdp.h>
-#include <arpa/inet.h>  // 或者 #include <netinet/in.h>
+#include <arpa/inet.h>  // or #include <netinet/in.h>
 #include <math.h>
 #include <time.h>
 
 #include "NTPServer.h"
+#include "DebugConfig.h"
 
 NTPServer::NTPServer() {
   onReadVariableCallback = NULL;
@@ -34,6 +35,9 @@ NTPServer::NTPServer(const char *referenceId, const char stratum)
   _stratum = stratum;
 }
 
+NTPServer::~NTPServer() {
+}
+
 int NTPServer::begin(UDP &udp) {
   // I am welcome to suggestions as to how to prevent needing an external UDP
   // object. To that end: what kind of UDP class are we employing? EthernetUdp or WifiUdp? OtherUdp?
@@ -46,6 +50,8 @@ int NTPServer::begin(UDP &udp) {
 void NTPServer::end() {
   if (_udp) {
     _udp->stop();
+    // Free the memory allocated by the derived class (WiFiNTPServer)
+    delete _udp;
     _udp = NULL;
   }
 }
@@ -153,8 +159,9 @@ void NTPServer::_htonTimestamp(const struct timeval tv, t_ntpTimestamp *dest) {
   ptr[2] = (w >> 8) & 0xFF;
   ptr[3] = w & 0xFF;
 
-  w = (tv.tv_usec * 1825) >> 5;
-  w = ((tv.tv_usec << 12) + (tv.tv_usec << 8) - w);
+  // Avoid signed integer overflow
+  uint64_t fraction = ((uint64_t)tv.tv_usec << 32) / 1000000ULL;
+  w = (uint32_t)fraction;
 
   ptr[4] = (w >> 24) & 0xFF;
   ptr[5] = (w >> 16) & 0xFF;
@@ -204,16 +211,46 @@ void NTPServer::_handleRequest(const struct timeval tvReceived) {
   // Mirror transmit time back to sender
   _u_packetBuffer.packet.ts_origin = _u_packetBuffer.packet.ts_transmit;
 
+
+  // T2: Server Receive Timestamp
+  _htonTimestamp(tvReceived, &_u_packetBuffer.packet.ts_received);
+
   _timestamp(&tv);
   tv.tv_usec = 0;
-
-  _htonTimestamp(tvReceived, &_u_packetBuffer.packet.ts_received);
   _htonTimestamp(tv, &_u_packetBuffer.packet.ts_reference);
 
-  _timestamp(&tv);
-  _htonTimestamp(tv, &_u_packetBuffer.packet.ts_transmit);
-
+  // T3: Server Transmit Timestamp
+  struct timeval tvTransmit;
+  _timestamp(&tvTransmit);
+  _htonTimestamp(tvTransmit, &_u_packetBuffer.packet.ts_transmit);
+  
   _send(sizeof(S_NTP_PACKET));
+
+  DEBUG_PRINTF(
+    "[NTP BASE] esp=%lld, refMicros=%lld, refSec=%lld\n",
+    (long long)esp_timer_get_time(),
+    (long long)_referenceTimeMicros,
+    (long long)_referenceTimeAsSeconds);
+
+  DEBUG_PRINTF(
+    "[NTP DEBUG] T2=%lld.%06ld, T3=%lld.%06ld, processing=%lld us\n",
+    (long long)tvReceived.tv_sec,
+    (long)tvReceived.tv_usec,
+    (long long)tvTransmit.tv_sec,
+    (long)tvTransmit.tv_usec,
+    (long long)((tvTransmit.tv_sec - tvReceived.tv_sec) * 1000000LL
+                + tvTransmit.tv_usec - tvReceived.tv_usec));
+
+  DEBUG_PRINTF(
+    "[NTP PACKET] Originate=%08lX%08lX\n"
+    "[NTP PACKET] Receive  =%08lX%08lX\n"
+    "[NTP PACKET] Transmit =%08lX%08lX\n",
+    (unsigned long)(_u_packetBuffer.packet.ts_origin >> 32),
+    (unsigned long)(_u_packetBuffer.packet.ts_origin & 0xFFFFFFFF),
+    (unsigned long)(_u_packetBuffer.packet.ts_received >> 32),
+    (unsigned long)(_u_packetBuffer.packet.ts_received & 0xFFFFFFFF),
+    (unsigned long)(_u_packetBuffer.packet.ts_transmit >> 32),
+    (unsigned long)(_u_packetBuffer.packet.ts_transmit & 0xFFFFFFFF));
 
   _requestsSucceeded++;
 }
@@ -273,7 +310,18 @@ int NTPServer::_recv(int cbExpectedBytes) {
     return L_NTP_R_ERROR;  // Not enough room in buffer
 
   if (firstCall) {
-    _udp->parsePacket();
+    int packetSize = _udp->parsePacket();
+
+    if (packetSize > 0) {
+      IPAddress remoteIP = _udp->remoteIP();
+
+      DEBUG_PRINTF(
+        "[NTP RX] UDP packet: %d bytes, from %u.%u.%u.%u:%u\n",
+        packetSize,
+        remoteIP[0], remoteIP[1], remoteIP[2], remoteIP[3],
+        _udp->remotePort());
+    }
+
     firstCall = 0;
   }
 
@@ -286,7 +334,17 @@ int NTPServer::_recv(int cbExpectedBytes) {
       return L_NTP_R_SUCCESS;
   } else {
     // Nothing left. Look for another packet.
-    if (_udp->parsePacket() > 0) {
+    int packetSize = _udp->parsePacket();
+
+    if (packetSize > 0) {
+      IPAddress remoteIP = _udp->remoteIP();
+
+      DEBUG_PRINTF(
+        "[NTP RX] UDP packet: %d bytes, from %u.%u.%u.%u:%u\n",
+        packetSize,
+        remoteIP[0], remoteIP[1], remoteIP[2], remoteIP[3],
+        _udp->remotePort());
+
       // We had another packet. Reset pointers and try again.
       _packetBufferPtr = 0;
 
@@ -305,14 +363,38 @@ int NTPServer::_recv(int cbExpectedBytes) {
 }
 
 int NTPServer::_send(int cbPacketSize) {
-  if (_udp == NULL)
+  if (_udp == NULL) {
+    DEBUG_PRINTLN("[NTP TX] ERROR: UDP is NULL");
     return L_NTP_R_ERROR;
+  }
 
-  // Sends out the current packet buffer as a single packet
-  _udp->beginPacket(_udp->remoteIP(), _udp->remotePort());
-  _udp->write((const unsigned char *)_u_packetBuffer.byteBuffer, cbPacketSize);
+  IPAddress remoteIP = _udp->remoteIP();
+  uint16_t remotePort = _udp->remotePort();
 
-  return (_udp->endPacket() == 1 ? L_NTP_R_SUCCESS : L_NTP_R_ERROR);
+  int beginResult = _udp->beginPacket(remoteIP, remotePort);
+
+  if (beginResult != 1) {
+    DEBUG_PRINTF("[NTP TX] beginPacket FAILED: %d\n", beginResult);
+    return L_NTP_R_ERROR;
+  }
+
+  size_t writeResult = _udp->write(
+    (const unsigned char *)_u_packetBuffer.byteBuffer,
+    cbPacketSize);
+
+  int endResult = _udp->endPacket();
+
+  DEBUG_PRINTF(
+    "[NTP TX] to %u.%u.%u.%u:%u, size=%d, write=%u, end=%d\n",
+    remoteIP[0], remoteIP[1], remoteIP[2], remoteIP[3],
+    remotePort,
+    cbPacketSize,
+    (unsigned int)writeResult,
+    endResult);
+
+  return (endResult == 1 && writeResult == cbPacketSize)
+           ? L_NTP_R_SUCCESS
+           : L_NTP_R_ERROR;
 }
 
 int NTPServer::_close(int reason) {
