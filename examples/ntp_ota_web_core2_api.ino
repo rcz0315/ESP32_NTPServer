@@ -3,6 +3,7 @@
 #include <TimeLib.h>
 #include <TinyGPSPlus.h>
 #include <ESPping.h>
+#include <string.h>
 
 #include <Update.h>
 #include <ArduinoJson.h>
@@ -11,6 +12,7 @@
 
 #include "WiFiNTPServer.h"  // Introduce NTPServer library
 #include "html.h"           // Include the HTML header (html_mini.h)
+#include "DebugConfig.h"
 
 // Current version
 String versionString = "********";
@@ -42,74 +44,147 @@ AsyncWebServer server(80);
 // Variable to store time information
 struct tm newTime;
 struct timeval tv;
-bool ppsFlag = false;
-int64_t lastPPSTime = 0;
+portMUX_TYPE ppsMux = portMUX_INITIALIZER_UNLOCKED;
+
+volatile bool ppsFlag = false;
+volatile int64_t lastPPSTime = 0;
+volatile int64_t previousPPSTime = 0;
 
 // Buffer to store GPS NMEA sentences
 String nmeaSentences[25];
 int nmeaIndex = 0;
+char nmeaBuffer[256];
+uint16_t nmeaBufferIndex = 0;
 
 void IRAM_ATTR ppsInterrupt() {
   // PPS signal detection, set PPS signal flag
-  lastPPSTime = esp_timer_get_time();  // Set lastPPSTime to the current time during initialization
+  portENTER_CRITICAL_ISR(&ppsMux);
+
+  previousPPSTime = lastPPSTime;
+  lastPPSTime = esp_timer_get_time();  // Record the timestamp of the current PPS pulse.
   ppsFlag = true;
+
+  portEXIT_CRITICAL_ISR(&ppsMux);
 }
 
 void gpsTask(void *parameter) {
-  // ---initialization---//
-  vTaskDelay(pdMS_TO_TICKS(2000));  // Delay for 2 seconds to allow the GPS to stabilize
-  // Clear any remaining data in the UART buffer
+  // Initialization
+  bool pendingPPS = false;
+  int64_t pendingPPSTime = 0;
+
+  #if DEBUG_MODE
+    int64_t rmcRxTime = 0;
+    int64_t currentPPS = 0;
+    int64_t previousPPS = 0;
+  #endif
+
+  vTaskDelay(pdMS_TO_TICKS(2000));  // Delay for 2 seconds to allow the GPS to stabilize.
+
+  // Clear any residual data in the UART
   while (ss.available()) {
     ss.read();
   }
-  // Wait for the first '$' to appear, ensuring a complete sentence
+
+  // Wait for the first '$' to begin, ensuring a complete sentence.
   while (true) {
     if (ss.read() == '$') {
-      gps.encode('$');
+      gps.encode('$');  // Pass to the parser
       break;
     }
   }
-  // ---Initialization complete---//
   
   for (;;) {
+    // Capture a pending PPS event
+    portENTER_CRITICAL(&ppsMux);
+    if (ppsFlag) {
+      pendingPPSTime = lastPPSTime;
+      ppsFlag = false;
+      pendingPPS = true;
+    }
+    portEXIT_CRITICAL(&ppsMux);
+
     // Read GPS NMEA data and pass it to TinyGPSPlus library for decoding
     while (ss.available()) {
       char c = ss.read();
       gps.encode(c);
-      
+
       // Uncomment and monitor the GPS output on the serial port
-      //Serial.print(c);
-      
+      // DEBUG_PRINT(c);
+
       if (c == '\n') {
-        nmeaSentences[nmeaIndex] = ss.readStringUntil('\n');
+        nmeaBuffer[nmeaBufferIndex] = '\0';
+
+        // Store the completed NMEA sentence
+        nmeaSentences[nmeaIndex] = String(nmeaBuffer);
         nmeaIndex = (nmeaIndex + 1) % 25;
-      }
-    }
 
-    // If a PPS signal is received and the time since the last PPS signal is less than 1500 milliseconds, update the time
-    if (ppsFlag && (esp_timer_get_time() - lastPPSTime < 1500)) {
-      // Make sure the GPS time data is up to date, otherwise do not set the time
-      if (gps.date.isUpdated() && gps.time.isUpdated() && gps.date.age() < 500 && gps.time.age() < 500) {
-        // Update NTPServer reference time
-        newTime.tm_year = gps.date.year() - 1900;
-        newTime.tm_mon = gps.date.month() - 1;
-        newTime.tm_mday = gps.date.day();
-        newTime.tm_hour = gps.time.hour();
-        newTime.tm_min = gps.time.minute();
-        newTime.tm_sec = gps.time.second();
+        // Process synchronization only for a complete RMC sentence
+        if (pendingPPS && (strncmp(nmeaBuffer, "$GPRMC", 6) == 0 || strncmp(nmeaBuffer, "$GNRMC", 6) == 0)) {
 
-        // Use `lastPPSTime`, the microsecond time captured during the interrupt, 
-        // as the base for setting the microsecond portion of the reference time
-        ntpServer.setReferenceTime(newTime, lastPPSTime);
+          #if DEBUG_MODE
+            int64_t rmcRxTime = esp_timer_get_time();
 
-        // Update internal RTC time, which will be lost if power is off
-        tv.tv_sec = mktime(&newTime);
-        
-        // The microsecond setting of `settimeofday` is set to 0 when the PPS pulse occurs
-        tv.tv_usec = 0;
-        settimeofday(&tv, NULL);
+            portENTER_CRITICAL(&ppsMux);
+            currentPPS = lastPPSTime;
+            previousPPS = previousPPSTime;
+            portEXIT_CRITICAL(&ppsMux);
+          #endif
 
-        ppsFlag = false;                     // Reset PPS signal flag
+          // Ensure GPS date and time data were updated within the last 1.5 seconds.
+          // This prevents using stale GPS data that may belong to a previous PPS cycle.
+          // Do not update the NTP reference time if either GPS data field is too old.
+          bool dateUpdated = gps.date.isUpdated();
+          bool timeUpdated = gps.time.isUpdated();
+          if (dateUpdated && timeUpdated && gps.date.age() < 1500 && gps.time.age() < 1500) {
+            // Update NTPServer reference time
+            newTime.tm_year = gps.date.year() - 1900;
+            newTime.tm_mon = gps.date.month() - 1;
+            newTime.tm_mday = gps.date.day();
+            newTime.tm_hour = gps.time.hour();
+            newTime.tm_min = gps.time.minute();
+            newTime.tm_sec = gps.time.second();
+
+            ntpServer.setReferenceTime(newTime, pendingPPSTime);  // // Use the PPS timestamp captured by the ISR.
+
+            DEBUG_PRINTF(
+              "[GPS SYNC] SET reference: %04d-%02d-%02d %02d:%02d:%02d\n"
+              "lastPPS=%lld, previousPPS=%lld\n",
+              newTime.tm_year + 1900,
+              newTime.tm_mon + 1,
+              newTime.tm_mday,
+              newTime.tm_hour,
+              newTime.tm_min,
+              newTime.tm_sec,
+              (long long)pendingPPSTime,
+              (long long)currentPPS,
+              (long long)previousPPS);
+
+            // Update internal RTC time, which will be lost if power is off
+            tv.tv_sec = mktime(&newTime);
+            tv.tv_usec = 0;
+            settimeofday(&tv, NULL);
+          }
+
+          // Log RMC reception time and PPS timestamps
+          DEBUG_PRINTF(
+            "[GPS RMC] %s\n"
+            "RMC RX=%lld\n"
+            "pendingPPS=%lld, currentPPS=%lld, previousPPS=%lld\n"
+            "RX-pendingPPS=%lld us\n"
+            "RX-currentPPS=%lld us\n",
+            nmeaBuffer,
+            (long long)rmcRxTime,
+            (long long)pendingPPSTime,
+            (long long)currentPPS,
+            (long long)previousPPS,
+            (long long)(rmcRxTime - pendingPPSTime),
+            (long long)(rmcRxTime - currentPPS));
+
+          pendingPPS = false;  // Reset PPS signal flag
+        }
+        nmeaBufferIndex = 0;
+      } else if (nmeaBufferIndex < sizeof(nmeaBuffer) - 1) {
+        nmeaBuffer[nmeaBufferIndex++] = c;
       }
     }
 
