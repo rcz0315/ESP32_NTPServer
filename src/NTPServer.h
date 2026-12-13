@@ -192,6 +192,7 @@ public:
   NTPServer();
   NTPServer(const char *referenceId, const char stratum);
 
+  virtual ~NTPServer();  // Declare the destructor as virtual to ensure polymorphism
   int begin(UDP &udp);
   void end();
 
