@@ -7,7 +7,7 @@ Although `ATGM336H-5N` can be powered by 5V, it is found that the GPS clock is a
 
 Because the ATGM336H-5N does not provide "leap second announcement information," the related functionality for "leap second announcements" has been omitted from the code.
 
-Compatible with Arduino ESP32 version `4.x`\
+Compatible with Arduino ESP32 version `4.x`
 
 Library Version\
 Time	`1.6.1`\
